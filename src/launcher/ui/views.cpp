@@ -626,11 +626,15 @@ void App::draw_sidebar() {
 
 // ---------------------------------------------------------------------------
 void App::draw_library() {
-  auto all = visible_games();
+  // This frame's list, by pointer: kept alive while an action below changes the library.
+  const auto visible = visible_games_snapshot();
+  std::vector<const meta::Game*> all;
+  all.reserve(visible->size());
+  for (const auto& g : *visible) all.push_back(&g);
   auto jobs = downloads_->snapshot();
   // Hidden entries are left out unless the player shows them (the chip below).
-  const auto hidden_count = std::ranges::count_if(all, [&](auto& g) { return hidden(g.id); });
-  std::erase_if(all, [&](auto& g) { return !settings_.listed(g.id); });
+  const auto hidden_count = std::ranges::count_if(all, [&](const meta::Game* g) { return hidden(g->id); });
+  std::erase_if(all, [&](const meta::Game* g) { return !settings_.listed(g->id); });
 
   // Header: title left; search, sort and refresh at the end of the filter row.
   float top = ImGui::GetCursorPosY();
@@ -685,7 +689,7 @@ void App::draw_library() {
 
   // Filter chips; "Hidden" shows or hides the entries the player hid.
   if (!all.empty() || hidden_count) {
-    auto installed_count = std::ranges::count_if(all, [&](auto& g) { return installed(g.id) != nullptr; });
+    auto installed_count = std::ranges::count_if(all, [&](const meta::Game* g) { return installed(g->id) != nullptr; });
     std::string all_label = std::format("All  {}##all", all.size());
     std::string installed_label = std::format("Installed  {}##installed", installed_count);
     // The choice is remembered (settings.json libraryInstalledOnly).
@@ -702,15 +706,27 @@ void App::draw_library() {
     gap(18);
   }
 
-  std::erase_if(all, [&](auto& g) {
-    return !search::matches(search_, g.name) || (settings_.installed_only && !installed(g.id));
+  std::erase_if(all, [&](const meta::Game* g) {
+    return !search::matches(search_, g->name) || (settings_.installed_only && !installed(g->id));
   });
-  std::sort(all.begin(), all.end(), [&](auto& a, auto& b) {
-    if (sort_ && a.recent != b.recent) return a.recent > b.recent;
-    // Installed games first when nothing was played yet, like the headset.
-    if (sort_ && (installed(a.id) != nullptr) != (installed(b.id) != nullptr)) return installed(a.id) != nullptr;
-    return lowercase(a.name) < lowercase(b.name);
-  });
+  {
+    // Sort keys computed once per game, not twice per comparison.
+    struct Keyed {
+      const meta::Game* game;
+      std::string name;
+      bool installed;
+    };
+    std::vector<Keyed> keyed;
+    keyed.reserve(all.size());
+    for (const auto* g : all) keyed.push_back({g, lowercase(g->name), installed(g->id) != nullptr});
+    std::sort(keyed.begin(), keyed.end(), [&](const Keyed& a, const Keyed& b) {
+      if (sort_ && a.game->recent != b.game->recent) return a.game->recent > b.game->recent;
+      // Installed games first when nothing was played yet, like the headset.
+      if (sort_ && a.installed != b.installed) return a.installed;
+      return a.name < b.name;
+    });
+    for (std::size_t i = 0; i < keyed.size(); ++i) all[i] = keyed[i].game;
+  }
 
   // The grid's padding only makes room for the hover ring and lift, so the
   // child starts that much further out and the tiles line up with the title.
@@ -773,7 +789,7 @@ void App::draw_library() {
   start = {std::round(start.x), std::round(start.y + s(8))};
   ImDrawList* gdl = ImGui::GetWindowDrawList();
   for (size_t i = 0; i < all.size(); ++i) {
-    auto& g = all[i];
+    const auto& g = *all[i];
     int col = int(i % columns), row = int(i / columns);
     ImVec2 p{std::round(start.x + col * (card_w + gap_x)), std::round(start.y + row * (card_h + gap_y))};
     ImGui::SetCursorScreenPos(p);
@@ -1012,9 +1028,9 @@ void App::download_progress(const download::Job& job, float width) {
 }
 
 void App::draw_game_page() {
-  auto list = visible_games();
-  auto it = std::ranges::find_if(list, [&](auto& g) { return g.id == selected_; });
-  if (it == list.end()) {
+  const auto list = visible_games_snapshot();
+  auto it = std::ranges::find_if(*list, [&](auto& g) { return g.id == selected_; });
+  if (it == list->end()) {
     selected_.clear();
     return;
   }
@@ -3176,7 +3192,7 @@ void App::draw_import() {
   {
     float inner = ImGui::GetContentRegionAvail().x;
     std::vector<meta::Game> games;
-    for (const auto& g : visible_games())
+    for (const auto& g : *visible_games_snapshot())
       if (installed(g.id)) games.push_back(g);
     std::ranges::sort(games, {}, [](const meta::Game& g) { return lowercase(g.name); });
     if (games.empty()) {

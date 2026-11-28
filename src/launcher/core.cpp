@@ -12,7 +12,11 @@
 #include "common/process.h"
 #include "common/saves_migration.h"
 #include "hle/ovrplatform/broker.h"
+#include <algorithm>
 #include <chrono>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace venture::launcher {
 namespace {
@@ -282,6 +286,8 @@ void Core::action(const std::function<void()> &fn) {
   } catch (...) {
     error(exception_text());
   }
+  // An action may change the library; callers keep their earlier snapshot alive.
+  forget_visible_games();
 }
 void Core::error(std::string message) {
   notice_ = std::move(message);
@@ -875,20 +881,35 @@ meta::Game *Core::game(std::string_view id) {
 }
 std::vector<meta::Game> Core::visible_games() const {
   std::vector<meta::Game> out;
-  std::set<std::string> seen;
+  out.reserve(games_.size() + installs_.size());
+  std::unordered_set<std::string> seen;
+  // One pass instead of game_owners() per game (a scan of every game for each
+  // account): the ids an account in the index owns, and each id's first listing.
+  std::unordered_set<std::string_view> owned_by_account;
+  std::unordered_map<std::string_view, const meta::Game *> first_listing;
+  for (const auto &g : games_) {
+    first_listing.try_emplace(g.id, &g);
+    if (g.owned && std::ranges::any_of(account_index_.accounts, [&](const auto &account) {
+          return g.ownership_account == account.account_id;
+        }))
+      owned_by_account.insert(g.id);
+  }
+  const auto listing = [&](std::string_view id) {
+    const auto found = first_listing.find(id);
+    return found == first_listing.end() ? nullptr : found->second;
+  };
   for (auto &g : games_)
-    if (g.owned && (!g.system || installed(g.id, false)) && !game_owners(g.id).empty() &&
-        seen.insert(g.id).second) {
+    if (g.owned && (!g.system || installed(g.id, false)) &&
+        owned_by_account.contains(meta::base_app(g.id)) && seen.insert(g.id).second) {
       out.push_back(g);
     }
   for (auto &i : installs_)
     if (seen.insert(i.id()).second) {
-      auto old = std::ranges::find_if(
-          games_, [&](auto &g) { return g.id == i.plan.app_id; });
+      const auto *old = listing(i.plan.app_id);
       // A pinned version: its game's listing, named with its version.
       if (i.plan.pinned) {
         meta::Game g;
-        if (old != games_.end())
+        if (old)
           g = *old;
         g.owned = false;
         g.id = i.id();
@@ -897,14 +918,14 @@ std::vector<meta::Game> Core::visible_games() const {
         continue;
       }
       // An import keyed by its package shows its store link's listing.
-      if (old == games_.end() && !i.plan.store_app_id.empty())
-        if (auto linked = std::ranges::find(games_, i.plan.store_app_id, &meta::Game::id); linked != games_.end()) {
+      if (!old && !i.plan.store_app_id.empty())
+        if (const auto *linked = listing(i.plan.store_app_id)) {
           out.push_back(*linked);
           out.back().id = i.id();
           out.back().owned = false;
           continue;
         }
-      if (old != games_.end()) {
+      if (old) {
         out.push_back(*old);
         out.back().owned = false;
       } else {
@@ -928,6 +949,11 @@ std::vector<meta::Game> Core::visible_games() const {
       }
     }
   return out;
+}
+std::shared_ptr<const std::vector<meta::Game>> Core::visible_games_snapshot() const {
+  if (!visible_snapshot_)
+    visible_snapshot_ = std::make_shared<const std::vector<meta::Game>>(visible_games());
+  return visible_snapshot_;
 }
 void Core::rescan() {
   // A change made while a scan runs (a store link written) may be missed by

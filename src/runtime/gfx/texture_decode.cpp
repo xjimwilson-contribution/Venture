@@ -1,6 +1,9 @@
 #include "gfx/texture_decode.h"
 
 #include <astcenc.h>
+// LZ4's bundled xxHash (lib/xxhash.c), compiled into this file as static functions.
+#define XXH_PRIVATE_API
+#include <xxhash.h>
 
 #include <algorithm>
 #include <array>
@@ -30,7 +33,6 @@
 #endif
 
 #include "common/log.h"
-#include "common/digest.h"
 #include "common/file_ops.h"
 #include "common/paths.h"
 #include "common/process.h"
@@ -237,18 +239,27 @@ class TexturePack {
   }
   // Copies a stored record of exactly out.size() bytes.
   bool find(const std::string& key, std::span<std::uint8_t> out) {
-    std::lock_guard held(mutex_);
-    if (const auto it = pending_.find(key); it != pending_.end()) {
-      if (it->second.size() != out.size()) return false;
-      std::memcpy(out.data(), it->second.data(), out.size());
-      return true;
+    std::uint64_t offset = 0;
+    {
+      std::lock_guard held(mutex_);
+      if (const auto it = pending_.find(key); it != pending_.end()) {
+        if (it->second.size() != out.size()) return false;
+        std::memcpy(out.data(), it->second.data(), out.size());
+        return true;
+      }
+      const auto it = index_.find(key);
+      if (it == index_.end() || !reader_) return false;
+      offset = it->second;
     }
-    const auto it = index_.find(key);
+    // The disk read and check run unlocked, so parallel loads and the writer do
+    // not queue behind one texture's read. reader_ is fixed once constructed;
+    // indexed records are complete and never rewritten by this process, and
+    // positional reads share no file position. The pack may still have changed
+    // since the index was read (find only trusts the checks), and stdio could
+    // serve a stale buffered copy: hence positional reads.
     PackHeader h{};
-    // Positional reads: the pack may have changed since the index was read (find
-    // only trusts the checks), and stdio could serve a stale buffered copy.
-    if (it == index_.end() || !reader_ || !read_at(reader_, it->second, &h, sizeof(h)) || h.key_size != key.size() ||
-        h.data_size != out.size() || !read_at(reader_, it->second + sizeof(h) + h.key_size, out.data(), out.size()))
+    if (!read_at(reader_, offset, &h, sizeof(h)) || h.key_size != key.size() ||
+        h.data_size != out.size() || !read_at(reader_, offset + sizeof(h) + h.key_size, out.data(), out.size()))
       return false;
     return pack_check(out.data(), out.size()) == h.data_check;
   }
@@ -645,14 +656,24 @@ std::size_t bc7_size(std::uint32_t w, std::uint32_t h, std::uint32_t layers) {
   return std::size_t((w + 3) / 4) * ((h + 3) / 4) * layers * 16;
 }
 }  // namespace
+namespace {
+// Cache keys name the input by content. A cryptographic digest is not needed:
+// two seeded 64-bit xxHash values (128 bits) collide with negligible
+// probability among a game's textures, at several times SHA-256's speed (SHA-256
+// ran at ~0.4-2 GB/s and hashed every texture before each lookup).
+std::string content_hash(std::span<const std::uint8_t> bytes) {
+  return std::format("{:016x}{:016x}", XXH64(bytes.data(), bytes.size(), 0),
+                     XXH64(bytes.data(), bytes.size(), 0x9e3779b97f4a7c15ull));
+}
+}  // namespace
 std::vector<std::uint8_t> decode_astc(
     std::uint32_t f, std::uint32_t w, std::uint32_t h, std::uint32_t layers,
     std::span<const std::uint8_t> blocks,
     const std::filesystem::path& cache_directory) {
   check_astc_image(f, w, h, layers, blocks);
   return cached(cache_directory,
-                std::format("astcenc-5.3.0-u8-v1-{}-{}-{}-{}-{}.rgba", f, w, h,
-                            layers, digest::sha256(blocks)),
+                std::format("astcenc-5.3.0-u8-v2-{}-{}-{}-{}-{}.rgba", f, w, h,
+                            layers, content_hash(blocks)),
                 static_cast<std::size_t>(w) * h * layers * 4, blocks.size(),
                 [&](auto& output) { decode_into(f, w, h, layers, blocks, output); });
 }
@@ -688,8 +709,8 @@ std::vector<std::uint8_t> transcode_astc_bc7(
     const std::filesystem::path& cache_directory) {
   check_astc_image(f, w, h, layers, blocks);
   return cached(cache_directory,
-                std::format("astcenc-5.3.0-bc7m6-v1-{}-{}-{}-{}-{}.bc7", f, w,
-                            h, layers, digest::sha256(blocks)),
+                std::format("astcenc-5.3.0-bc7m6-v2-{}-{}-{}-{}-{}.bc7", f, w,
+                            h, layers, content_hash(blocks)),
                 bc7_size(w, h, layers), blocks.size(), [&](auto& output) {
                   std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * layers * 4);
                   decode_into(f, w, h, layers, blocks, rgba);

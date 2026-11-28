@@ -4,6 +4,7 @@
 #include "common/environment.h"
 #include "core/thread_runtime.h"
 #include "core/thread.h"
+#include "core/thread_lifetime.h"
 #include "cpu/cpu.h"
 #include "core/signals.h"
 #include "core/error.h"
@@ -19,6 +20,7 @@
 #include <cstdlib>
 #include <format>
 #include <mutex>
+#include <thread>
 #include <utility>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -301,6 +303,23 @@ int sleep_until(GuestThread& thread, std::int64_t deadline, std::int64_t request
   } catch (...) {
     profile::scheduling_end(event);
     throw;
+  }
+}
+void host_sleep_until(std::int64_t deadline) noexcept {
+  struct Sleeper {
+    std::mutex mutex;
+    platform::TimedWait wait;
+  };
+  try {
+    // Owned past an adopted thread's guest TLS destructors, which may poll a queue.
+    auto& sleeper = thread_lifetime::local<Sleeper, struct HostSleep>();
+    std::unique_lock lock(sleeper.mutex);
+    // Not notifiable: nothing notifies it, and a pure sleep gets the most precise timeout.
+    while (monotonic_ns() < deadline && sleeper.wait.wait_until(lock, deadline, false) == 0) {}
+  } catch (...) {
+    // Allocation failure creating the timer: an imprecise sleep is still a sleep.
+    const auto remaining = deadline - monotonic_ns();
+    if (remaining > 0) std::this_thread::sleep_for(std::chrono::nanoseconds(remaining));
   }
 }
 std::vector<FutexWaitSnapshot> futex_wait_snapshot() {

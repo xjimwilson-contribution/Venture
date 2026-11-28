@@ -23,7 +23,9 @@
 #include <deque>
 #include <future>
 #include <map>
+#include <memory>
 #include <set>
+#include <vector>
 namespace venture::import {
 class Source;
 }
@@ -350,6 +352,11 @@ protected:
   }
   meta::Game *game(std::string_view id);
   std::vector<meta::Game> visible_games() const;
+  // visible_games(), built at most once until forget_visible_games(): the
+  // launcher forgets it every frame and after each action(). Shared, so a
+  // caller's snapshot stays valid while an action it runs changes the library.
+  std::shared_ptr<const std::vector<meta::Game>> visible_games_snapshot() const;
+  void forget_visible_games() { visible_snapshot_.reset(); }
   // Meta lists a newer build than the installed one (needs the game's details).
   bool update_available(std::string_view id) const;
 
@@ -357,6 +364,7 @@ protected:
   bool owns_download_queue() const { return queue_lock_ != nullptr; }
 
 private:
+  mutable std::shared_ptr<const std::vector<meta::Game>> visible_snapshot_;
   bool started_ = false, stopped_ = false;
   std::unique_ptr<FileLock> queue_lock_;
 };
