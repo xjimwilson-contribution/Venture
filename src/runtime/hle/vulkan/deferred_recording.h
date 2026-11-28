@@ -87,6 +87,9 @@ struct Recording {
 inline std::atomic<std::uint32_t> active{0};
 inline std::mutex mutex;
 inline std::unordered_map<Key, std::unique_ptr<Recording>> recordings;
+// Bumped under `mutex` whenever `recordings` gains, replaces or loses an entry,
+// so a thread's remembered find() answer is never reused past such a change.
+inline std::atomic<std::uint64_t> recordings_epoch{1};
 inline bool enabled() {
   static const bool on = [] {
     const auto* e = environment::getenv("VENTURE_VK_DEFERRED_RECORDING");
@@ -96,9 +99,25 @@ inline bool enabled() {
 }
 inline Recording* find(Key command_buffer) {
   if (!active.load(std::memory_order_acquire)) return nullptr;
+  // While any buffer records, every vkCmd* on every thread asks this. Each
+  // thread remembers its last answer, so a render thread recording one buffer
+  // takes the shared lock only when it changes buffer or a recording starts or
+  // ends anywhere. As for the returned pointer, Vulkan's external
+  // synchronization (a buffer, and its pool, is not reset or freed while
+  // another thread records it) keeps a remembered recording alive.
+  struct Memo {
+    Key buffer = 0;
+    std::uint64_t epoch = 0;
+    Recording* recording = nullptr;
+  };
+  thread_local Memo memo;  // trivially destructible: safe in late thread-exit code
+  if (memo.buffer == command_buffer && memo.epoch == recordings_epoch.load(std::memory_order_acquire))
+    return memo.recording;
   std::lock_guard lock(mutex);
   const auto it = recordings.find(command_buffer);
-  return it == recordings.end() ? nullptr : it->second.get();
+  memo = {command_buffer, recordings_epoch.load(std::memory_order_relaxed),
+          it == recordings.end() ? nullptr : it->second.get()};
+  return memo.recording;
 }
 inline std::unique_ptr<Recording> take(Key command_buffer) {
   if (!active.load(std::memory_order_acquire)) return nullptr;
@@ -107,6 +126,7 @@ inline std::unique_ptr<Recording> take(Key command_buffer) {
   if (it == recordings.end()) return nullptr;
   auto r = std::move(it->second);
   recordings.erase(it);
+  recordings_epoch.fetch_add(1, std::memory_order_release);
   active.fetch_sub(1, std::memory_order_release);
   return r;
 }
@@ -118,6 +138,7 @@ inline Recording* start(Key command_buffer, VkCommandPool pool) {
   auto& slot = recordings[command_buffer];
   if (!slot) active.fetch_add(1, std::memory_order_release);
   slot = std::move(r);
+  recordings_epoch.fetch_add(1, std::memory_order_release);
   return slot.get();
 }
 // The buffer was reset, freed or begun again: what it recorded is gone.
@@ -128,6 +149,7 @@ inline void drop_pool(VkCommandPool pool) {
   for (auto it = recordings.begin(); it != recordings.end();)
     if (it->second->pool == pool) {
       it = recordings.erase(it);
+      recordings_epoch.fetch_add(1, std::memory_order_release);
       active.fetch_sub(1, std::memory_order_release);
     } else ++it;
 }

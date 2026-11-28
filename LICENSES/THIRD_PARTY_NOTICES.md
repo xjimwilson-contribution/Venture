@@ -51,7 +51,9 @@ physical input a binding uses; the license grants no trademark rights and
 Venture is not endorsed by these companies.
 
 The runtime's JIT block cache compresses its records with LZ4 (`lib/lz4.c`,
-BSD-2-Clause, `lib/LICENSE` in the pinned archive).
+BSD-2-Clause, `lib/LICENSE` in the pinned archive). The texture cache names its
+entries with the xxHash copy in the same archive (`lib/xxhash.c`, BSD-2-Clause,
+the same `lib/LICENSE`).
 
 ## Lucide
 

@@ -7,6 +7,7 @@
 #include "common/saves_migration.h"
 #include "hle/ovrplatform/broker.h"
 #include "common/log.h"
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include "launcher/ui/logo.h"
@@ -443,7 +444,10 @@ void App::tick() {
   Core::tick();
   take_import_picks();
   textures_->drain();
-  for (auto &g : visible_games())
+  // The results applied above may change the library: one list per frame,
+  // shared with this frame's draw.
+  forget_visible_games();
+  for (auto &g : *visible_games_snapshot())
     textures_->request(g, !options_.offline, store_id_of(g.id));
 }
 void App::choose_import(bool folder) {
@@ -603,8 +607,18 @@ int App::run() {
     };
     int wait =
         (frame - last_input_ > 1200 && !ImGui::IsAnyItemActive()) ? 100 : 0;
-    if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)
+    const auto window_flags = SDL_GetWindowFlags(window_);
+    if (window_flags & SDL_WINDOW_MINIMIZED)
       wait = 250;
+    // While a game plays and the idle launcher is in the background, its frames
+    // share the CPU and GPU with the game: repaint at 2 Hz, or 1 Hz when hidden.
+    // Any event (focus, input, a worker's wake) still ends the wait at once.
+    if (wait && !(window_flags & SDL_WINDOW_INPUT_FOCUS) && !options_.launch_requested &&
+        std::ranges::any_of(running_, [](const auto &r) { return r.second.process.active(); }) &&
+        std::ranges::none_of(downloads_->snapshot(), [](const download::Job &job) {
+          return job.state == download::State::downloading || job.state == download::State::checking;
+        }))
+      wait = window_flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED) ? 1000 : 500;
     if (wait && SDL_WaitEventTimeout(&event, wait))
       process(event);
     while (SDL_PollEvent(&event))

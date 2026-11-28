@@ -1,9 +1,9 @@
 #include "gfx/queue_sync.h"
 #include "common/log.h"
+#include "core/wait.h"
 #include "platform/process_info.h"
 #include <algorithm>
 #include <map>
-#include <thread>
 #include <chrono>
 
 namespace venture::gfx {
@@ -67,7 +67,7 @@ DeviceQueueLock::DeviceQueueLock(VkDevice device) {
         }
       }
     }
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    host_sleep_until(monotonic_ns() + 50'000);  // precise on Windows, unlike sleep_for
   }
 }
 }

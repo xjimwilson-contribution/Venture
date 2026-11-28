@@ -41,6 +41,12 @@ inline int futex_wake(GuestAddr address, int count, sync_census::WakeSource sour
 
 // Sleeps until the deadline or an interrupting signal. Returns 0 or -EINTR.
 int sleep_until(GuestThread& thread, std::int64_t deadline_ns, std::int64_t requested_ns = -1);
+// Sleeps the calling thread, guest or host, until the monotonic deadline with the
+// platform's most precise timeout (platform::TimedWait as a sleep). For short
+// host polling loops: std::this_thread::sleep_for rounds a sub-millisecond
+// request up to whole milliseconds on Windows, up to the 15.6 ms scheduler tick.
+// Guest signals do not interrupt it.
+void host_sleep_until(std::int64_t deadline_ns) noexcept;
 struct FutexWaitSnapshot {
   std::int32_t tid;
   GuestAddr address;

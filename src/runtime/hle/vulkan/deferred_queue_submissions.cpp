@@ -1,9 +1,9 @@
 #include "deferred_queue_submissions.h"
 #include "chain.h"
 #include "common/log.h"
+#include "core/wait.h"
 #include <algorithm>
 #include <chrono>
-#include <thread>
 
 namespace venture::vulkan {
 namespace {
@@ -339,8 +339,10 @@ VkResult DeferredQueueSubmissions::wait_submitted(std::uint32_t logical, std::ui
     }
     if (timeout_ns != UINT64_MAX &&
         std::chrono::steady_clock::now() - start >= std::chrono::nanoseconds(timeout_ns)) return VK_TIMEOUT;
-    // A host signal on another caller thread must be able to enter/flush.
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    // A host signal on another caller thread must be able to enter/flush. A
+    // precise 50 us poll: sleep_for rounds it up to 1-15.6 ms on Windows, and
+    // xrEndFrame's image handoff waits here (guest_end_flush).
+    host_sleep_until(monotonic_ns() + 50'000);
   }
 }
 VkResult DeferredQueueSubmissions::wait_idle(std::uint32_t logical) {
